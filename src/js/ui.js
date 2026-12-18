@@ -47,49 +47,33 @@ function hideStatus() {
 
 // ===== Footer Loading Status (Netscape-stil) =====
 
-let loadingStepIndex = 0;
 let progressAnimFrame = null;
 let progressTarget = 0;
 let progressCurrent = 0;
 let footerResetTimeout = null;
 
-/** Status-steg mapping til progress-prosent */
-const LOADING_STEP_PROGRESS = {
-    'lookup': 15,
-    'connect': 30,
-    'transfer': 60,
-    'convert': 75,
-    'render': 90,
-    'done': 100,
-    'error': 0,
-    'waiting': 45,
-    'stopped': 0,
+/** Lastestatus og fremdrift, uavhengig av valgt språk. */
+const LOADING_STATUS_PROGRESS = {
+    'status.lookup': 15,
+    'status.connectHost': 30,
+    'status.geminiHandshake': 30,
+    'status.gopherSearch': 30,
+    'status.openingFile': 30,
+    'status.transfer': 60,
+    'status.converting': 75,
+    'status.convertingSearch': 75,
+    'status.convertingError': 75,
+    'status.rendering': 90,
+    'status.renderingText': 90,
+    'status.loaded': 100,
+    'status.cached': 100,
+    'status.fetchFailed': 0,
+    'status.waitingForChoice': 45,
+    'status.waitingForInput': 45,
+    'status.certificateChanged': 0,
+    'status.clientCertificateRequired': 0,
+    'status.markdownOnly': 0,
 };
-
-/**
- * Parser en loading-status melding og gir tilbake progress-steg
- * @param {string} msg - Status-melding fra backend
- * @returns {string} Steg-nøkkel
- */
-function parseLoadingStep(msg) {
-    // Strip emoji-prefiks hvis tilstede
-    const cleanMsg = msg.replace(/^[\u{1F300}-\u{1F9FF}]\s*/u, '');
-    
-    if (cleanMsg.startsWith('Slår opp')) return 'lookup';
-    if (cleanMsg.startsWith('HTTP') || cleanMsg.startsWith('HTTPS') || cleanMsg.startsWith('Gemini') || cleanMsg.startsWith('Gopher') || cleanMsg.startsWith('Lokal fil')) {
-        if (cleanMsg.includes('Slår opp')) return 'lookup';
-        if (cleanMsg.includes('Kobler til') || cleanMsg.includes('handshake') || cleanMsg.includes('Åpner')) return 'connect';
-    }
-    if (cleanMsg.startsWith('Kobler til')) return 'connect';
-    if (cleanMsg.startsWith('Overfører data')) return 'transfer';
-    if (cleanMsg.startsWith('Konverterer')) return 'convert';
-    if (cleanMsg.startsWith('Rendrer')) return 'render';
-    if (cleanMsg.startsWith('Dokument: Ferdig') || cleanMsg.includes('Hentet fra cache')) return 'done';
-    if (cleanMsg.startsWith('Feil')) return 'error';
-    if (cleanMsg.startsWith('Venter')) return 'waiting';
-    if (cleanMsg.startsWith('Stoppet')) return 'stopped';
-    return 'transfer';
-}
 
 /**
  * Starter loading-indikatoren i footer
@@ -99,7 +83,6 @@ function startFooterLoading() {
         clearTimeout(footerResetTimeout);
         footerResetTimeout = null;
     }
-    loadingStepIndex = 0;
     progressCurrent = 0;
     progressTarget = 0;
     elements.footerStatus.textContent = t('footer.connecting');
@@ -109,22 +92,23 @@ function startFooterLoading() {
 
 /**
  * Oppdaterer loading-status i footer med Netscape-lignende meldinger
- * @param {string} message - Statusmelding fra backend
+ * @param {{key: string, args?: Record<string, string | number>}} status - Status fra backend
  */
-function updateLoadingStatus(message) {
-    elements.footerStatus.textContent = message;
-    
-    const step = parseLoadingStep(message);
-    progressTarget = LOADING_STEP_PROGRESS[step] || 50;
-    
-    // Animer progress-baren jevnt
+function updateLoadingStatus(status) {
+    if (!status || !Object.hasOwn(LOADING_STATUS_PROGRESS, status.key)) {
+        console.warn('Unknown loading-status event');
+        return;
+    }
+    if (footerResetTimeout) {
+        clearTimeout(footerResetTimeout);
+        footerResetTimeout = null;
+    }
+    elements.footerStatus.textContent = t(status.key, status.args);
+    progressTarget = LOADING_STATUS_PROGRESS[status.key];
     animateProgress();
-    
-    // Hvis ferdig, planlegg reset
-    if (step === 'done') {
-        footerResetTimeout = setTimeout(() => {
-            stopFooterLoading();
-        }, 1500);
+
+    if (progressTarget === 100) {
+        footerResetTimeout = setTimeout(stopFooterLoading, 1500);
     }
 }
 
@@ -134,6 +118,12 @@ function updateLoadingStatus(message) {
 function animateProgress() {
     if (progressAnimFrame) {
         cancelAnimationFrame(progressAnimFrame);
+        progressAnimFrame = null;
+    }
+    if (progressTarget <= progressCurrent) {
+        progressCurrent = progressTarget;
+        elements.footerProgressBar.style.width = progressCurrent + '%';
+        return;
     }
     
     function step() {
@@ -154,6 +144,10 @@ function animateProgress() {
  * Stopper loading-indikatoren og resetter footer
  */
 function stopFooterLoading() {
+    if (footerResetTimeout) {
+        clearTimeout(footerResetTimeout);
+        footerResetTimeout = null;
+    }
     if (progressAnimFrame) {
         cancelAnimationFrame(progressAnimFrame);
         progressAnimFrame = null;

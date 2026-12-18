@@ -109,10 +109,13 @@ model {
       technology 'Rust (async/await, Tokio)'
 
       commands = component 'commands.rs' {
-        description 'Tauri IPC-kommandoer eksponert til frontend. Koordinerer alle bakgrunnsoperasjoner.'
+        description 'Tauri IPC-kommandoer. Nettverkslasting returnerer LoadOutcome eller LoadError. Lastestatus sendes med i18n-nøkkel og eventuelle argumenter.'
+      }
+      pipeline = component 'pipeline.rs' {
+        description 'Felles innlastingspipeline for HTTP, Gemini og Gopher. Henter via Protocol-adaptere, normaliserer til Markdown, rendrer og cacher.'
       }
       fetcher = component 'fetcher.rs' {
-        description 'HTTP/HTTPS-klient (reqwest). Validerer URL, henter innhold og detekterer Content-Type.'
+        description 'HTTP/HTTPS-klient (reqwest med rustls og AWS-LC). Validerer URL, henter innhold og detekterer Content-Type.'
       }
       markdown_mod = component 'markdown.rs' {
         description 'Markdown-rendering med pulldown-cmark (CommonMark + GFM: tabeller, tasklister)'
@@ -121,7 +124,7 @@ model {
         description 'Konverterer HTML til Markdown via html2md. Saniterer script/style-elementer.'
       }
       gemini_mod = component 'gemini.rs' {
-        description 'Gemini-protokollklient (TCP+TLS). Implementerer TOFU-sertifikathåndtering og redirect-logikk.'
+        description 'Gemini-protokollklient (TCP+TLS med rustls og AWS-LC). Implementerer TOFU-sertifikathåndtering og redirect-logikk.'
       }
       gemtext_mod = component 'gemtext.rs' {
         description 'Parser for Gemtext-format. Konverterer gemtext til Markdown.'
@@ -187,26 +190,25 @@ model {
 
   // IPC → Backend
   bare.tauri_runtime -> bare.backend.commands 'Kaller Rust-kommandoer'
-  bare.backend.commands -> bare.tauri_runtime 'Returnerer svar'
+  bare.backend.commands -> bare.tauri_runtime 'Returnerer svar og sender statusnøkler for innlasting'
 
   // Backend interne
-  bare.backend.commands -> bare.backend.fetcher 'fetch_url()'
+  bare.backend.commands -> bare.backend.pipeline 'Laster eksterne dokumenter'
+  bare.backend.commands -> bare.backend.fetcher 'Løser relative HTTP-URL-er'
   bare.backend.commands -> bare.backend.markdown_mod 'render_markdown()'
-  bare.backend.commands -> bare.backend.converter 'convert_url()'
-  bare.backend.commands -> bare.backend.gemini_mod 'fetch_gemini()'
-  bare.backend.commands -> bare.backend.gopher_mod 'fetch_gopher()'
+  bare.backend.commands -> bare.backend.gemini_mod 'Løser relative Gemini-URL-er'
+  bare.backend.commands -> bare.backend.gopher_mod 'Løser relative Gopher-URL-er'
   bare.backend.commands -> bare.backend.settings_mod 'get/update_settings()'
   bare.backend.commands -> bare.backend.bookmarks_mod 'get/add/remove_bookmark()'
 
-  bare.backend.fetcher -> bare.backend.markdown_mod 'Sender hentet innhold til rendering'
-  bare.backend.fetcher -> bare.backend.converter 'Sender HTML-innhold til konvertering'
-  bare.backend.converter -> bare.backend.markdown_mod 'Sender konvertert Markdown til rendering'
-
-  bare.backend.gemini_mod -> bare.backend.gemtext_mod 'Parser Gemtext-respons'
-  bare.backend.gemtext_mod -> bare.backend.markdown_mod 'Sender konvertert Markdown til rendering'
-
-  bare.backend.gopher_mod -> bare.backend.gophermap_mod 'Parser Gopher-menyer'
-  bare.backend.gophermap_mod -> bare.backend.markdown_mod 'Sender konvertert Markdown til rendering'
+  bare.backend.pipeline -> bare.backend.fetcher 'Henter HTTP/HTTPS-respons'
+  bare.backend.pipeline -> bare.backend.gemini_mod 'Henter Gemini-respons'
+  bare.backend.pipeline -> bare.backend.gopher_mod 'Henter Gopher-innhold og søkeresultater'
+  bare.backend.pipeline -> bare.backend.settings_mod 'Leser konverteringsinnstillinger'
+  bare.backend.pipeline -> bare.backend.converter 'Konverterer HTML til Markdown'
+  bare.backend.pipeline -> bare.backend.gemtext_mod 'Konverterer Gemtext til Markdown'
+  bare.backend.pipeline -> bare.backend.gophermap_mod 'Konverterer Gopher-menyer til Markdown'
+  bare.backend.pipeline -> bare.backend.markdown_mod 'Rendrer normalisert Markdown'
 
   // Backend → lagring
   bare.backend.gemini_mod -> bare.known_hosts 'Leser/skriver TOFU-fingerprints'
@@ -224,7 +226,7 @@ model {
   bare.frontend.main_js -> bare.frontend.navigation_js 'Kaller navigasjonsfunksjoner'
   bare.frontend.main_js -> bare.frontend.ui_js 'Oppdaterer UI-tilstand'
   bare.frontend.main_js -> bare.frontend.state_js 'Initialiserer global state'
-  bare.frontend.navigation_js -> bare.frontend.ui_js 'Oppdaterer statusbar og tittel'
+  bare.frontend.navigation_js -> bare.frontend.ui_js 'Viser side, feilmelding eller input-dialog ut fra IPC-svaret'
   bare.frontend.navigation_js -> bare.frontend.state_js 'Oppdaterer historikkliste'
   bare.frontend.settings_js -> bare.frontend.state_js 'Lagrer innstillinger i state'
   bare.frontend.bookmarks_js -> bare.frontend.state_js 'Oppdaterer bokmerkestilstand'
@@ -315,7 +317,7 @@ views {
       gopher_servers,
       local_fs
 
-    style bare.backend.commands {
+    style bare.backend.commands, bare.backend.pipeline {
       color blue
     }
     style bare.backend.fetcher, bare.backend.gemini_mod, bare.backend.gopher_mod {

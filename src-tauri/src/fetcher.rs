@@ -12,6 +12,13 @@ use url::Url;
 /// Maksimal størrelse på HTTP-respons (5MB), likt Gemini og Gopher
 const MAX_RESPONSE_SIZE: usize = 5 * 1024 * 1024;
 
+/// User-Agent med kun hovedversjon, for å minimere fingeravtrykket
+const BARE_USER_AGENT: &str = concat!(
+    "Bare/",
+    env!("CARGO_PKG_VERSION_MAJOR"),
+    " (Markdown Browser)"
+);
+
 /// Feil som kan oppstå under henting av innhold
 #[derive(Debug, Error)]
 pub enum FetchError {
@@ -35,6 +42,9 @@ pub enum FetchError {
 
     #[error("Timeout: Serveren svarte ikke innen {0} sekunder")]
     Timeout(u64),
+
+    #[error("Blokkert: En ekstern side kan ikke åpne lokale filer ({0})")]
+    LocalFileBlocked(String),
 }
 
 /// Resultat fra en vellykket fetch-operasjon
@@ -70,10 +80,7 @@ impl Fetcher {
 
     /// Opprett en Fetcher med egendefinert timeout
     pub fn with_timeout(timeout_seconds: u64) -> Self {
-        // Prøv først å bygge klient med custom user agent
-        let user_agent = format!("Bare/{} (Markdown Browser)", env!("CARGO_PKG_VERSION"));
-
-        let client = if let Ok(value) = user_agent.parse() {
+        let client = if let Ok(value) = BARE_USER_AGENT.parse() {
             let mut headers = HeaderMap::new();
             headers.insert(USER_AGENT, value);
 
@@ -113,7 +120,7 @@ impl Fetcher {
             .map_err(|e| FetchError::InvalidUrl(format!("{}: {}", url_str, e)))?;
 
         match parsed.scheme() {
-            "http" | "https" | "gemini" => Ok(parsed),
+            "http" | "https" => Ok(parsed),
             scheme => Err(FetchError::UnsupportedScheme(scheme.to_string())),
         }
     }
@@ -256,6 +263,36 @@ pub fn resolve_url(base: &str, relative: &str) -> Result<String, FetchError> {
     Ok(resolved.to_string())
 }
 
+/// Hindrer at en ekstern side navigerer til lokale filer
+///
+/// Lenker fra eksterne sider (http, https, gemini, gopher, osv.) får ikke
+/// peke til `file:`-URLer. Kun lokale sider kan lenke til andre lokale filer.
+///
+/// # Arguments
+/// * `base` - URL-en til siden lenken ble klikket på
+/// * `target` - Den ferdig løste mål-URL-en
+///
+/// # Returns
+/// * `Ok(())` - Navigasjonen er tillatt
+/// * `Err(FetchError::LocalFileBlocked)` - Ekstern side forsøker å nå en lokal fil
+pub fn ensure_no_local_escalation(base: &str, target: &str) -> Result<(), FetchError> {
+    let target_is_file = Url::parse(target)
+        .map(|u| u.scheme() == "file")
+        .unwrap_or(false);
+    if !target_is_file {
+        return Ok(());
+    }
+
+    let base_is_file = Url::parse(base)
+        .map(|u| u.scheme() == "file")
+        .unwrap_or(false);
+    if base_is_file {
+        Ok(())
+    } else {
+        Err(FetchError::LocalFileBlocked(target.to_string()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,9 +310,57 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_url_gemini() {
+    fn test_validate_url_rejects_gemini() {
+        // Gemini hentes av GeminiClient, ikke av HTTP-fetcheren
         let result = Fetcher::validate_url("gemini://example.com/page");
-        assert!(result.is_ok());
+        assert!(matches!(result, Err(FetchError::UnsupportedScheme(s)) if s == "gemini"));
+    }
+
+    #[test]
+    fn test_user_agent_hides_exact_version() {
+        assert!(BARE_USER_AGENT.starts_with("Bare/"));
+        assert!(!BARE_USER_AGENT.contains(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn test_local_escalation_blocked_from_remote_bases() {
+        for base in [
+            "https://example.com/page",
+            "http://example.com/",
+            "gemini://example.org/",
+            "gopher://example.org/1/",
+        ] {
+            for target in [
+                "file:///etc/passwd.md",
+                "FILE:///C:/Users/x/notes.md",
+                "file:/C:/doc.pdf",
+            ] {
+                assert!(
+                    matches!(
+                        ensure_no_local_escalation(base, target),
+                        Err(FetchError::LocalFileBlocked(_))
+                    ),
+                    "{} -> {} skulle vært blokkert",
+                    base,
+                    target
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_local_escalation_allows_safe_navigation() {
+        assert!(ensure_no_local_escalation("file:///home/u/a.md", "file:///home/u/b.md").is_ok());
+        assert!(
+            ensure_no_local_escalation("https://example.com/", "https://example.com/b").is_ok()
+        );
+        assert!(ensure_no_local_escalation("file:///home/u/a.md", "https://example.com/").is_ok());
+    }
+
+    #[test]
+    fn test_resolve_url_relative_file_scheme_is_caught() {
+        let resolved = resolve_url("https://example.com/page", "file:/etc/x.md").unwrap();
+        assert!(ensure_no_local_escalation("https://example.com/page", &resolved).is_err());
     }
 
     #[test]

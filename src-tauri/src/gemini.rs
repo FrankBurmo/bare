@@ -3,8 +3,10 @@
 //! Implementerer Gemini-protokollen (gemini://) med TOFU (Trust On First Use)
 //! sertifikathåndtering. Bruker TLS over TCP på port 1965.
 
+use crate::mutex::lock_or_recover;
 use log::{debug, info, warn};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use serde::{Deserialize, Serialize};
@@ -34,10 +36,19 @@ const MAX_REDIRECTS: u8 = 5;
 
 /// Internt resultat fra en enkelt fetch-operasjon
 enum FetchOutcome {
-    /// Ferdig resultat
-    Success(GeminiResponse),
+    Complete(GeminiOutcome),
     /// Redirect til ny URL
     Redirect(String),
+}
+
+/// Innhold eller en forespørsel om input fra Gemini-serveren.
+pub(crate) enum GeminiOutcome {
+    Page(GeminiResponse),
+    NeedsInput {
+        prompt: String,
+        sensitive: bool,
+        url: String,
+    },
 }
 
 /// Feil som kan oppstå under Gemini-forespørsler
@@ -60,12 +71,6 @@ pub enum GeminiError {
 
     #[error("Ugyldig respons fra serveren: {0}")]
     InvalidResponse(String),
-
-    #[error("Serveren ber om input: {0}")]
-    InputRequired(String),
-
-    #[error("Sensitiv input forespurt: {0}")]
-    SensitiveInputRequired(String),
 
     #[error("For mange redirects (maks {0})")]
     RedirectLoop(u8),
@@ -92,8 +97,8 @@ pub struct GeminiResponse {
     pub status: u8,
     /// Meta-felt (MIME-type for 2x, URL for 3x, feilmelding for 4x/5x)
     pub meta: String,
-    /// Respons-body (kun for 2x-statuskoder)
-    pub body: Option<String>,
+    /// Respons-body for 2x-statuskoder
+    pub body: String,
     /// Den endelige URL-en (etter eventuelle redirects)
     pub final_url: String,
 }
@@ -261,7 +266,10 @@ impl GeminiClient {
 
     /// Opprett en ny GeminiClient med egendefinert timeout
     pub fn with_timeout(timeout_seconds: u64) -> Self {
-        let tls_config = ClientConfig::builder()
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let tls_config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("AWS-LC støtter rustls sine standard TLS-versjoner")
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(TofuVerifier))
             .with_no_client_auth();
@@ -306,7 +314,7 @@ impl GeminiClient {
     }
 
     /// Hent innhold fra en Gemini-URL
-    pub async fn fetch(&self, url_str: &str) -> Result<GeminiResponse, GeminiError> {
+    pub(crate) async fn fetch(&self, url_str: &str) -> Result<GeminiOutcome, GeminiError> {
         let mut current_url = url_str.to_string();
         let mut redirect_count: u8 = 0;
 
@@ -316,7 +324,7 @@ impl GeminiClient {
             }
 
             match self.fetch_single(&current_url).await? {
-                FetchOutcome::Success(response) => return Ok(response),
+                FetchOutcome::Complete(outcome) => return Ok(outcome),
                 FetchOutcome::Redirect(new_url) => {
                     info!(
                         "Gemini: Redirect {} -> {} (#{}/{})",
@@ -380,7 +388,7 @@ impl GeminiClient {
                 let fingerprint = cert_fingerprint(cert);
                 debug!("Gemini: Sertifikat-fingerprint mottatt for {}", host_port);
 
-                let mut store = self.tofu_store.lock().unwrap();
+                let mut store = lock_or_recover(&self.tofu_store, "Gemini TOFU");
                 store.verify(&host_port, &fingerprint)?;
 
                 // Lagre oppdatert TOFU-lager
@@ -423,12 +431,14 @@ impl GeminiClient {
         // Håndter statuskoder
         match status / 10 {
             1 => {
-                // Input påkrevd
-                if status == 11 {
-                    Err(GeminiError::SensitiveInputRequired(meta))
-                } else {
-                    Err(GeminiError::InputRequired(meta))
-                }
+                // Ny input erstatter query, så ikke send eventuell tidligere input tilbake.
+                let mut prompt_url = url;
+                prompt_url.set_query(None);
+                Ok(FetchOutcome::Complete(GeminiOutcome::NeedsInput {
+                    prompt: meta,
+                    sensitive: status == 11,
+                    url: prompt_url.to_string(),
+                }))
             }
             2 => {
                 // Suksess — les body
@@ -451,12 +461,14 @@ impl GeminiClient {
 
                 let body_str = String::from_utf8_lossy(&body).to_string();
 
-                Ok(FetchOutcome::Success(GeminiResponse {
-                    status,
-                    meta,
-                    body: Some(body_str),
-                    final_url: url_str.to_string(),
-                }))
+                Ok(FetchOutcome::Complete(GeminiOutcome::Page(
+                    GeminiResponse {
+                        status,
+                        meta,
+                        body: body_str,
+                        final_url: url_str.to_string(),
+                    },
+                )))
             }
             3 => {
                 // Redirect

@@ -3,15 +3,16 @@
 //! IPC-kommandoer som kan kalles fra frontend.
 
 use crate::bookmarks::{self, Bookmark, BookmarkStore};
-use crate::converter;
-use crate::fetcher::{self, Fetcher};
-use crate::gemini::{self, GeminiClient, GeminiError};
-use crate::gemtext;
+use crate::fetcher;
+use crate::gemini;
 use crate::gopher;
-use crate::gophermap;
 use crate::markdown;
-use crate::settings::{self, ConversionMode, FontFamily, Settings, Theme};
-use log::debug;
+use crate::mutex::lock_or_recover;
+use crate::pipeline::{
+    self, Gemini, Gopher, Http, LoadError, LoadErrorCode, LoadOutcome, LoadingStatus, Protocol,
+    RenderedPage,
+};
+use crate::settings::{self, ConversionMode, FontFamily, Settings, Theme, SETTINGS};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -19,46 +20,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use tauri::{Emitter, WebviewUrl, WebviewWindowBuilder};
 
-// Emoji-konstanter for protokollidentifikasjon
-const EMOJI_HTTPS: &str = "🔒";
-const EMOJI_HTTP: &str = "🌐";
-const EMOJI_GEMINI: &str = "📡";
-const EMOJI_GOPHER: &str = "🐿️";
-const EMOJI_FILE: &str = "📁";
-
-/// Global HTTP-klient (gjenbrukes for alle forespørsler)
-static FETCHER: LazyLock<Fetcher> = LazyLock::new(Fetcher::new);
-
-/// Global Gemini-klient (gjenbrukes for alle Gemini-forespørsler)
-static GEMINI_CLIENT: LazyLock<GeminiClient> = LazyLock::new(GeminiClient::new);
-
 /// Global bokmerke-lagring
 static BOOKMARKS: LazyLock<Mutex<BookmarkStore>> = LazyLock::new(|| {
     let path = bookmarks::get_bookmarks_path();
     Mutex::new(BookmarkStore::load(&path).unwrap_or_default())
 });
 
-/// Global innstillingslagring
-static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| {
-    let path = settings::get_settings_path();
-    Mutex::new(Settings::load(&path).unwrap_or_default())
-});
-
 /// Løpenummer som sikrer unike etiketter for nye vinduer.
 static NEXT_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Global cache for rendrede sider (LRU - Least Recently Used)
-/// Lagrer opptil 50 sider for å øke hastigheten på navigasjon.
-static RENDER_CACHE: LazyLock<Mutex<lru::LruCache<String, RenderedPage>>> =
-    LazyLock::new(|| Mutex::new(lru::LruCache::new(std::num::NonZeroUsize::new(50).unwrap())));
-
-/// Ekstraher vertsnavn fra en URL for visning i statusbar
-fn extract_host(url: &str) -> String {
-    url::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_string()))
-        .unwrap_or_else(|| url.to_string())
-}
 
 /// Henter app-versjon fra Cargo.toml
 #[tauri::command]
@@ -87,24 +56,6 @@ pub fn close_window(window: tauri::Window) -> Result<(), String> {
     window
         .close()
         .map_err(|error| format!("Kunne ikke lukke vinduet: {error}"))
-}
-
-/// Resultat fra markdown-rendering
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RenderedPage {
-    /// HTML-innhold
-    pub html: String,
-    /// Tittel ekstrahert fra markdown (hvis funnet)
-    pub title: Option<String>,
-    /// URL-en som ble brukt (etter eventuelle redirects)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    /// Om innholdet ble hentet fra nettverket
-    #[serde(default)]
-    pub is_remote: bool,
-    /// Om innholdet ble konvertert fra HTML
-    #[serde(default)]
-    pub was_converted: bool,
 }
 
 /// Rendrer markdown-tekst til HTML
@@ -153,24 +104,22 @@ pub fn open_file(path: String, window: tauri::Window) -> Result<RenderedPage, St
     }
 
     // Steg 1: Åpner fil
-    let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("fil");
-    let _ = window.emit(
-        "loading-status",
-        format!("{} Lokal fil: Åpner {}...", EMOJI_FILE, filename),
-    );
+    let filename = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned();
+    emit_loading_status(&window, LoadingStatus::OpeningFile { filename });
 
     // Les innholdet
     let content = fs::read_to_string(&path).map_err(|e| format!("Kunne ikke lese fil: {}", e))?;
 
     // Steg 2: Rendrer markdown
-    let _ = window.emit(
-        "loading-status",
-        format!("{} Lokal fil: Rendrer markdown...", EMOJI_FILE),
-    );
+    emit_loading_status(&window, LoadingStatus::Rendering);
     let html = markdown::render(&content);
     let title = markdown::extract_title(&content);
 
-    let _ = window.emit("loading-status", "Dokument: Ferdig");
+    emit_loading_status(&window, LoadingStatus::Loaded);
 
     Ok(RenderedPage {
         html,
@@ -181,154 +130,31 @@ pub fn open_file(path: String, window: tauri::Window) -> Result<RenderedPage, St
     })
 }
 
+fn emit_loading_status(window: &tauri::Window, status: LoadingStatus) {
+    if let Err(error) = window.emit("loading-status", status) {
+        log::warn!("Kunne ikke sende lastestatus: {error}");
+    }
+}
+
+async fn load_remote(
+    url: &str,
+    window: &tauri::Window,
+    protocol: impl Protocol,
+) -> Result<LoadOutcome, LoadError> {
+    let status = |message| emit_loading_status(window, message);
+    pipeline::load(url, &protocol, &status).await
+}
+
 /// Henter og rendrer markdown fra en URL
 ///
 /// # Arguments
 /// * `url` - URL til markdown-filen som skal hentes
 ///
 /// # Returns
-/// RenderedPage med HTML og tittel, eller feilmelding
+/// Rendret side, forespørsel om konvertering eller innlastingsfeil
 #[tauri::command]
-pub async fn fetch_url(url: String, window: tauri::Window) -> Result<RenderedPage, String> {
-    // Sjekk cache først
-    {
-        let mut cache = RENDER_CACHE.lock().unwrap();
-        if let Some(cached) = cache.get(&url) {
-            debug!("Cache hit for URL: {}", url);
-            let _ = window.emit("loading-status", "Dokument: Hentet fra cache");
-            return Ok(cached.clone());
-        }
-    }
-
-    // Detekter protokoll
-    let parsed_url = url::Url::parse(&url).map_err(|e| e.to_string())?;
-    let scheme = parsed_url.scheme();
-    let host = extract_host(&url);
-    let protocol_emoji = if scheme == "https" {
-        EMOJI_HTTPS
-    } else {
-        EMOJI_HTTP
-    };
-    let protocol_name = if scheme == "https" { "HTTPS" } else { "HTTP" };
-
-    // Steg 1: Slår opp vert
-    let _ = window.emit(
-        "loading-status",
-        format!("{} {}: Slår opp {}...", protocol_emoji, protocol_name, host),
-    );
-
-    // Steg 2: Kobler til
-    let tls_info = if scheme == "https" { "/TLS" } else { "" };
-    let _ = window.emit(
-        "loading-status",
-        format!(
-            "{} {}{}: Kobler til {}...",
-            protocol_emoji, protocol_name, tls_info, host
-        ),
-    );
-
-    let result = FETCHER.fetch(&url).await.map_err(|e| {
-        let _ = window.emit("loading-status", "Feil under henting");
-        e.to_string()
-    })?;
-
-    // Steg 3: Overfører data
-    let bytes = result.content.len();
-    let _ = window.emit(
-        "loading-status",
-        format!("Overfører data... ({} bytes)", bytes),
-    );
-
-    // Hent konverteringsinnstillinger
-    let settings = SETTINGS.lock().unwrap();
-    let conversion_mode = settings.conversion_mode.clone();
-    let _readability_enabled = settings.readability_enabled;
-    drop(settings);
-
-    if result.is_markdown {
-        // Steg 4: Rendrer markdown
-        let _ = window.emit("loading-status", "Rendrer markdown...");
-        let html = markdown::render(&result.content);
-        let title = markdown::extract_title(&result.content);
-
-        let _ = window.emit("loading-status", "Dokument: Ferdig");
-
-        let page = RenderedPage {
-            html,
-            title,
-            url: Some(result.final_url.clone()),
-            is_remote: true,
-            was_converted: false,
-        };
-
-        // Lagre i cache
-        {
-            let mut cache = RENDER_CACHE.lock().unwrap();
-            if result.final_url != url {
-                cache.put(result.final_url.clone(), page.clone());
-            }
-            cache.put(url, page.clone());
-        }
-
-        return Ok(page);
-    }
-
-    // Ikke-markdown innhold - sjekk konverteringsmodus
-    match conversion_mode {
-        ConversionMode::MarkdownOnly => {
-            let _ = window.emit("loading-status", "Stoppet: Kun markdown");
-            Err(format!(
-                "Innholdet er ikke markdown (Content-Type: {:?}). Konvertering er deaktivert i innstillingene.",
-                result.content_type
-            ))
-        }
-        ConversionMode::AskEverytime => {
-            let _ = window.emit("loading-status", "Venter på brukervalg...");
-            // Returner en spesiell respons som ber frontend spørre brukeren
-            Err(format!(
-                "CONVERSION_PROMPT:Innholdet er HTML. Vil du konvertere det til markdown?:{}",
-                result.final_url
-            ))
-        }
-        ConversionMode::ConvertAll => {
-            // Steg 4: Konverterer HTML
-            let _ = window.emit("loading-status", "Konverterer HTML til markdown...");
-            let conversion_result = converter::html_to_markdown(
-                &result.content,
-                Some(&result.final_url),
-                _readability_enabled,
-            );
-
-            // Steg 5: Rendrer markdown
-            let _ = window.emit("loading-status", "Rendrer markdown...");
-            let html = markdown::render(&conversion_result.markdown);
-
-            let title = conversion_result
-                .title
-                .or_else(|| markdown::extract_title(&conversion_result.markdown));
-
-            let _ = window.emit("loading-status", "Dokument: Ferdig");
-
-            let page = RenderedPage {
-                html,
-                title,
-                url: Some(result.final_url.clone()),
-                is_remote: true,
-                was_converted: true,
-            };
-
-            // Lagre i cache
-            {
-                let mut cache = RENDER_CACHE.lock().unwrap();
-                if result.final_url != url {
-                    cache.put(result.final_url.clone(), page.clone());
-                }
-                cache.put(url, page.clone());
-            }
-
-            Ok(page)
-        }
-    }
+pub async fn fetch_url(url: String, window: tauri::Window) -> Result<LoadOutcome, LoadError> {
+    load_remote(&url, &window, Http::Navigate).await
 }
 
 /// Konverter HTML til markdown manuelt (for "Spør hver gang"-modus)
@@ -337,75 +163,10 @@ pub async fn fetch_url(url: String, window: tauri::Window) -> Result<RenderedPag
 /// * `url` - URL til siden som skal konverteres
 ///
 /// # Returns
-/// RenderedPage med konvertert innhold
+/// Rendret side med konvertert innhold eller innlastingsfeil
 #[tauri::command]
-pub async fn convert_url(url: String, window: tauri::Window) -> Result<RenderedPage, String> {
-    // Detekter protokoll
-    let parsed_url = url::Url::parse(&url).map_err(|e| e.to_string())?;
-    let scheme = parsed_url.scheme();
-    let host = extract_host(&url);
-    let protocol_emoji = if scheme == "https" {
-        EMOJI_HTTPS
-    } else {
-        EMOJI_HTTP
-    };
-    let protocol_name = if scheme == "https" { "HTTPS" } else { "HTTP" };
-
-    let _ = window.emit(
-        "loading-status",
-        format!("{} {}: Slår opp {}...", protocol_emoji, protocol_name, host),
-    );
-    let tls_info = if scheme == "https" { "/TLS" } else { "" };
-    let _ = window.emit(
-        "loading-status",
-        format!(
-            "{} {}{}: Kobler til {}...",
-            protocol_emoji, protocol_name, tls_info, host
-        ),
-    );
-
-    let result = FETCHER.fetch(&url).await.map_err(|e| {
-        let _ = window.emit("loading-status", "Feil under henting");
-        e.to_string()
-    })?;
-
-    let bytes = result.content.len();
-    let _ = window.emit(
-        "loading-status",
-        format!("Overfører data... ({} bytes)", bytes),
-    );
-
-    // Hent readability-innstilling
-    let settings = SETTINGS.lock().unwrap();
-    let readability_enabled = settings.readability_enabled;
-    drop(settings);
-
-    // Konverter HTML til markdown
-    let _ = window.emit("loading-status", "Konverterer HTML til markdown...");
-    let conversion_result = converter::html_to_markdown(
-        &result.content,
-        Some(&result.final_url),
-        readability_enabled,
-    );
-
-    // Render markdown til HTML for visning
-    let _ = window.emit("loading-status", "Rendrer markdown...");
-    let html = markdown::render(&conversion_result.markdown);
-
-    // Bruk tittel fra konvertering eller markdown
-    let title = conversion_result
-        .title
-        .or_else(|| markdown::extract_title(&conversion_result.markdown));
-
-    let _ = window.emit("loading-status", "Dokument: Ferdig");
-
-    Ok(RenderedPage {
-        html,
-        title,
-        url: Some(result.final_url),
-        is_remote: true,
-        was_converted: true,
-    })
+pub async fn convert_url(url: String, window: tauri::Window) -> Result<LoadOutcome, LoadError> {
+    load_remote(&url, &window, Http::Convert).await
 }
 
 /// Løser en relativ URL mot en base-URL
@@ -418,7 +179,14 @@ pub async fn convert_url(url: String, window: tauri::Window) -> Result<RenderedP
 /// Absolutt URL
 #[tauri::command]
 pub fn resolve_url(base_url: String, relative_url: String) -> Result<String, String> {
-    fetcher::resolve_url(&base_url, &relative_url).map_err(|e| e.to_string())
+    let resolved = fetcher::resolve_url(&base_url, &relative_url);
+    guard_resolved(&base_url, resolved.map_err(|e| e.to_string())?)
+}
+
+/// Avviser løste URL-er som ville latt en ekstern side åpne lokale filer
+fn guard_resolved(base_url: &str, resolved: String) -> Result<String, String> {
+    fetcher::ensure_no_local_escalation(base_url, &resolved).map_err(|e| e.to_string())?;
+    Ok(resolved)
 }
 
 // ===== Bokmerke-commands =====
@@ -446,14 +214,14 @@ impl From<&Bookmark> for BookmarkInfo {
 /// Hent alle bokmerker
 #[tauri::command]
 pub fn get_bookmarks() -> Vec<BookmarkInfo> {
-    let store = BOOKMARKS.lock().unwrap();
+    let store = lock_or_recover(&BOOKMARKS, "bokmerker");
     store.list().iter().map(BookmarkInfo::from).collect()
 }
 
 /// Legg til et nytt bokmerke
 #[tauri::command]
 pub fn add_bookmark(title: String, url: String) -> Result<BookmarkInfo, String> {
-    let mut store = BOOKMARKS.lock().unwrap();
+    let mut store = lock_or_recover(&BOOKMARKS, "bokmerker");
 
     let bookmark = Bookmark {
         id: bookmarks::generate_id(),
@@ -474,7 +242,7 @@ pub fn add_bookmark(title: String, url: String) -> Result<BookmarkInfo, String> 
 /// Fjern et bokmerke
 #[tauri::command]
 pub fn remove_bookmark(id: String) -> Result<(), String> {
-    let mut store = BOOKMARKS.lock().unwrap();
+    let mut store = lock_or_recover(&BOOKMARKS, "bokmerker");
     store.remove(&id).map_err(|e| e.to_string())?;
 
     // Lagre til fil
@@ -485,7 +253,7 @@ pub fn remove_bookmark(id: String) -> Result<(), String> {
 /// Sjekk om en URL er bokmerket
 #[tauri::command]
 pub fn is_bookmarked(url: String) -> bool {
-    let store = BOOKMARKS.lock().unwrap();
+    let store = lock_or_recover(&BOOKMARKS, "bokmerker");
     store.is_bookmarked(&url)
 }
 
@@ -547,7 +315,7 @@ impl From<&Settings> for SettingsInfo {
 /// Hent gjeldende innstillinger
 #[tauri::command]
 pub fn get_settings() -> SettingsInfo {
-    let settings = SETTINGS.lock().unwrap();
+    let settings = lock_or_recover(&SETTINGS, "innstillinger");
     SettingsInfo::from(&*settings)
 }
 
@@ -571,7 +339,7 @@ pub struct UpdateSettingsParams {
 /// Oppdater innstillinger
 #[tauri::command]
 pub fn update_settings(params: UpdateSettingsParams) -> Result<SettingsInfo, String> {
-    let mut settings = SETTINGS.lock().unwrap();
+    let mut settings = lock_or_recover(&SETTINGS, "innstillinger");
 
     if let Some(t) = params.theme {
         settings.theme = match t.as_str() {
@@ -648,7 +416,7 @@ pub fn update_settings(params: UpdateSettingsParams) -> Result<SettingsInfo, Str
 /// Zoom inn
 #[tauri::command]
 pub fn zoom_in() -> Result<SettingsInfo, String> {
-    let mut settings = SETTINGS.lock().unwrap();
+    let mut settings = lock_or_recover(&SETTINGS, "innstillinger");
     settings.zoom_in();
 
     let path = settings::get_settings_path();
@@ -660,7 +428,7 @@ pub fn zoom_in() -> Result<SettingsInfo, String> {
 /// Zoom ut
 #[tauri::command]
 pub fn zoom_out() -> Result<SettingsInfo, String> {
-    let mut settings = SETTINGS.lock().unwrap();
+    let mut settings = lock_or_recover(&SETTINGS, "innstillinger");
     settings.zoom_out();
 
     let path = settings::get_settings_path();
@@ -672,7 +440,7 @@ pub fn zoom_out() -> Result<SettingsInfo, String> {
 /// Tilbakestill zoom
 #[tauri::command]
 pub fn zoom_reset() -> Result<SettingsInfo, String> {
-    let mut settings = SETTINGS.lock().unwrap();
+    let mut settings = lock_or_recover(&SETTINGS, "innstillinger");
     settings.zoom_reset();
 
     let path = settings::get_settings_path();
@@ -689,148 +457,10 @@ pub fn zoom_reset() -> Result<SettingsInfo, String> {
 /// * `url` - Gemini-URL å hente (gemini://...)
 ///
 /// # Returns
-/// RenderedPage med konvertert gemtext→markdown→HTML, eller feilmelding
+/// Rendret side, forespørsel om input eller innlastingsfeil
 #[tauri::command]
-pub async fn fetch_gemini(url: String, window: tauri::Window) -> Result<RenderedPage, String> {
-    // Sjekk cache først
-    {
-        let mut cache = RENDER_CACHE.lock().unwrap();
-        if let Some(cached) = cache.get(&url) {
-            debug!("Cache hit for Gemini URL: {}", url);
-            let _ = window.emit("loading-status", "Dokument: Hentet fra cache");
-            return Ok(cached.clone());
-        }
-    }
-
-    let host = extract_host(&url);
-
-    // Steg 1: Gemini TLS-handshake
-    let _ = window.emit(
-        "loading-status",
-        format!(
-            "{} Gemini TLS-handshake (port 1965) med {}...",
-            EMOJI_GEMINI, host
-        ),
-    );
-
-    let result = GEMINI_CLIENT.fetch(&url).await;
-
-    match result {
-        Ok(response) => {
-            let body = response.body.unwrap_or_default();
-            let bytes = body.len();
-
-            // Steg 2: Overfører data
-            let _ = window.emit(
-                "loading-status",
-                format!("Overfører data... ({} bytes)", bytes),
-            );
-
-            // Sjekk om innholdet er gemtext
-            let is_gemtext = response.meta.is_empty()
-                || response.meta.starts_with("text/gemini")
-                || response.meta == "text/gemini";
-
-            if is_gemtext {
-                // Steg 3: Konverterer gemtext
-                let _ = window.emit("loading-status", "Konverterer gemtext...");
-                let gemtext_result = gemtext::gemtext_to_markdown(&body);
-
-                // Steg 4: Rendrer markdown
-                let _ = window.emit("loading-status", "Rendrer markdown...");
-                let html = markdown::render(&gemtext_result.markdown);
-
-                let title = gemtext_result
-                    .title
-                    .or_else(|| markdown::extract_title(&gemtext_result.markdown));
-
-                let _ = window.emit("loading-status", "Dokument: Ferdig");
-
-                let page = RenderedPage {
-                    html,
-                    title,
-                    url: Some(response.final_url.clone()),
-                    is_remote: true,
-                    was_converted: true,
-                };
-
-                // Lagre i cache
-                {
-                    let mut cache = RENDER_CACHE.lock().unwrap();
-                    if response.final_url != url {
-                        cache.put(response.final_url.clone(), page.clone());
-                    }
-                    cache.put(url, page.clone());
-                }
-
-                Ok(page)
-            } else if response.meta.starts_with("text/") {
-                // Ren tekst — vis som markdown-kodeblokk
-                let _ = window.emit("loading-status", "Rendrer tekst...");
-                let markdown_content = format!("```\n{}\n```", body);
-                let html = markdown::render(&markdown_content);
-
-                let _ = window.emit("loading-status", "Dokument: Ferdig");
-
-                let page = RenderedPage {
-                    html,
-                    title: None,
-                    url: Some(response.final_url.clone()),
-                    is_remote: true,
-                    was_converted: true,
-                };
-
-                // Lagre i cache
-                {
-                    let mut cache = RENDER_CACHE.lock().unwrap();
-                    if response.final_url != url {
-                        cache.put(response.final_url.clone(), page.clone());
-                    }
-                    cache.put(url, page.clone());
-                }
-
-                Ok(page)
-            } else {
-                // Ikke-tekstinnhold
-                Err(format!(
-                    "Innholdstypen '{}' støttes ikke. Bare kan kun vise tekst-basert innhold.",
-                    response.meta
-                ))
-            }
-        }
-        Err(GeminiError::InputRequired(prompt)) => {
-            let _ = window.emit("loading-status", "Venter på brukerinput...");
-            Err(format!("GEMINI_INPUT_PROMPT:{}", prompt))
-        }
-        Err(GeminiError::SensitiveInputRequired(prompt)) => {
-            let _ = window.emit("loading-status", "Venter på brukerinput...");
-            Err(format!("GEMINI_SENSITIVE_INPUT_PROMPT:{}", prompt))
-        }
-        Err(GeminiError::CertificateChanged {
-            host,
-            old_fp,
-            new_fp,
-        }) => {
-            let _ = window.emit("loading-status", "Sertifikat-feil");
-            Err(format!(
-                "⚠️ Sertifikatadvarsel for {}!\n\n\
-                 Sertifikatet har endret seg siden forrige besøk.\n\
-                 Dette kan indikere et sikkerhetsbrudd.\n\n\
-                 Gammelt fingerprint: {}\nNytt fingerprint: {}",
-                host, old_fp, new_fp
-            ))
-        }
-        Err(GeminiError::ClientCertRequired) => {
-            let _ = window.emit("loading-status", "Klientsertifikat påkrevd");
-            Err("Denne Gemini-kapselen krever klientsertifikat.\n\
-                 Denne funksjonaliteten er ikke støttet ennå."
-                .to_string())
-        }
-        Err(e) => {
-            let _ = window.emit("loading-status", "Feil under henting");
-            Err(e.to_string())
-        }
-    }
+pub async fn fetch_gemini(url: String, window: tauri::Window) -> Result<LoadOutcome, LoadError> {
+    load_remote(&url, &window, Gemini).await
 }
 
 /// Sender brukerinput til en Gemini-server (statuskode 10)
@@ -842,19 +472,19 @@ pub async fn fetch_gemini(url: String, window: tauri::Window) -> Result<Rendered
 /// * `input` - Brukerens input-tekst
 ///
 /// # Returns
-/// RenderedPage med resultatet, eller feilmelding
+/// Rendret side, ny forespørsel om input eller innlastingsfeil
 #[tauri::command]
 pub async fn submit_gemini_input(
     url: String,
     input: String,
     window: tauri::Window,
-) -> Result<RenderedPage, String> {
+) -> Result<LoadOutcome, LoadError> {
     // Konstruer URL med input som query-parameter
-    let mut parsed = url::Url::parse(&url).map_err(|e| format!("Ugyldig URL: {}", e))?;
+    let mut parsed = gemini::GeminiClient::validate_url(&url)
+        .map_err(|error| LoadError::new(LoadErrorCode::InvalidUrl, error.to_string()))?;
     parsed.set_query(Some(&input));
 
-    let input_url = parsed.to_string();
-    fetch_gemini(input_url, window).await
+    load_remote(parsed.as_str(), &window, Gemini).await
 }
 
 /// Løser en relativ URL mot en Gemini base-URL
@@ -867,7 +497,8 @@ pub async fn submit_gemini_input(
 /// Absolutt URL
 #[tauri::command]
 pub fn resolve_gemini_url(base_url: String, relative_url: String) -> Result<String, String> {
-    gemini::resolve_gemini_url(&base_url, &relative_url).map_err(|e| e.to_string())
+    let resolved = gemini::resolve_gemini_url(&base_url, &relative_url);
+    guard_resolved(&base_url, resolved.map_err(|e| e.to_string())?)
 }
 
 // ===== Gopher-commands =====
@@ -878,186 +509,10 @@ pub fn resolve_gemini_url(base_url: String, relative_url: String) -> Result<Stri
 /// * `url` - Gopher-URL å hente (gopher://...)
 ///
 /// # Returns
-/// RenderedPage med konvertert gophermap→markdown→HTML, eller feilmelding
+/// Rendret side, forespørsel om søkestreng eller innlastingsfeil
 #[tauri::command]
-pub async fn fetch_gopher(url: String, window: tauri::Window) -> Result<RenderedPage, String> {
-    // Sjekk cache først
-    {
-        let mut cache = RENDER_CACHE.lock().unwrap();
-        if let Some(cached) = cache.get(&url) {
-            debug!("Cache hit for Gopher URL: {}", url);
-            let _ = window.emit("loading-status", "Dokument: Hentet fra cache");
-            return Ok(cached.clone());
-        }
-    }
-
-    let host = extract_host(&url);
-
-    // Steg 1: Kobler til
-    let _ = window.emit(
-        "loading-status",
-        format!("{} Gopher: Kobler til {} (port 70)...", EMOJI_GOPHER, host),
-    );
-
-    let result = gopher::fetch(&url).await;
-
-    match result {
-        Ok(response) => {
-            let bytes = response.body.len();
-
-            // Steg 2: Overfører data
-            let _ = window.emit(
-                "loading-status",
-                format!("Overfører data... ({} bytes)", bytes),
-            );
-
-            match response.content_type {
-                gopher::GopherContentType::Menu => {
-                    // Steg 3: Konverterer gophermap
-                    let _ = window.emit("loading-status", "Konverterer gophermap...");
-                    let gophermap_result =
-                        gophermap::to_markdown(&response.items, &response.final_url);
-
-                    // Steg 4: Rendrer markdown
-                    let _ = window.emit("loading-status", "Rendrer markdown...");
-                    let html = markdown::render(&gophermap_result.markdown);
-
-                    let title = gophermap_result
-                        .title
-                        .or_else(|| markdown::extract_title(&gophermap_result.markdown));
-
-                    let _ = window.emit("loading-status", "Dokument: Ferdig");
-
-                    let page = RenderedPage {
-                        html,
-                        title,
-                        url: Some(response.final_url.clone()),
-                        is_remote: true,
-                        was_converted: true,
-                    };
-
-                    // Lagre i cache
-                    {
-                        let mut cache = RENDER_CACHE.lock().unwrap();
-                        if response.final_url != url {
-                            cache.put(response.final_url.clone(), page.clone());
-                        }
-                        cache.put(url, page.clone());
-                    }
-
-                    Ok(page)
-                }
-                gopher::GopherContentType::Text => {
-                    // Steg 3: Rendrer tekst som markdown
-                    let _ = window.emit("loading-status", "Rendrer markdown...");
-                    let html = markdown::render(&response.body);
-                    let title = markdown::extract_title(&response.body);
-
-                    let _ = window.emit("loading-status", "Dokument: Ferdig");
-
-                    let page = RenderedPage {
-                        html,
-                        title,
-                        url: Some(response.final_url.clone()),
-                        is_remote: true,
-                        was_converted: false,
-                    };
-
-                    // Lagre i cache
-                    {
-                        let mut cache = RENDER_CACHE.lock().unwrap();
-                        if response.final_url != url {
-                            cache.put(response.final_url.clone(), page.clone());
-                        }
-                        cache.put(url, page.clone());
-                    }
-
-                    Ok(page)
-                }
-                gopher::GopherContentType::Html => {
-                    // Konverter HTML til markdown
-                    let _ = window.emit("loading-status", "Konverterer HTML til markdown...");
-                    // Hent readability-innstilling
-                    let settings = SETTINGS.lock().unwrap();
-                    let readability_enabled = settings.readability_enabled;
-                    drop(settings);
-
-                    let conversion_result = converter::html_to_markdown(
-                        &response.body,
-                        Some(&response.final_url),
-                        readability_enabled,
-                    );
-
-                    let _ = window.emit("loading-status", "Rendrer markdown...");
-                    let html = markdown::render(&conversion_result.markdown);
-                    let title = conversion_result
-                        .title
-                        .or_else(|| markdown::extract_title(&conversion_result.markdown));
-
-                    let _ = window.emit("loading-status", "Dokument: Ferdig");
-
-                    let page = RenderedPage {
-                        html,
-                        title,
-                        url: Some(response.final_url.clone()),
-                        is_remote: true,
-                        was_converted: true,
-                    };
-
-                    // Lagre i cache
-                    {
-                        let mut cache = RENDER_CACHE.lock().unwrap();
-                        if response.final_url != url {
-                            cache.put(response.final_url.clone(), page.clone());
-                        }
-                        cache.put(url, page.clone());
-                    }
-
-                    Ok(page)
-                }
-                gopher::GopherContentType::Error => {
-                    // Vis feilmeny som markdown
-                    let _ = window.emit("loading-status", "Konverterer feilmelding...");
-                    let gophermap_result =
-                        gophermap::to_markdown(&response.items, &response.final_url);
-                    let html = markdown::render(&gophermap_result.markdown);
-
-                    let _ = window.emit("loading-status", "Dokument: Ferdig");
-
-                    let page = RenderedPage {
-                        html,
-                        title: Some("Gopher-feil".to_string()),
-                        url: Some(response.final_url.clone()),
-                        is_remote: true,
-                        was_converted: true,
-                    };
-
-                    // Lagre i cache
-                    {
-                        let mut cache = RENDER_CACHE.lock().unwrap();
-                        if response.final_url != url {
-                            cache.put(response.final_url.clone(), page.clone());
-                        }
-                        cache.put(url, page.clone());
-                    }
-
-                    Ok(page)
-                }
-                gopher::GopherContentType::Search => {
-                    // Bør ikke skje — search håndteres via SearchInputRequired error
-                    Err("GOPHER_SEARCH_PROMPT:".to_string() + &url)
-                }
-            }
-        }
-        Err(gopher::GopherError::SearchInputRequired) => {
-            let _ = window.emit("loading-status", "Venter på søkeinput...");
-            Err(format!("GOPHER_SEARCH_PROMPT:{}", url))
-        }
-        Err(e) => {
-            let _ = window.emit("loading-status", "Feil under henting");
-            Err(e.to_string())
-        }
-    }
+pub async fn fetch_gopher(url: String, window: tauri::Window) -> Result<LoadOutcome, LoadError> {
+    load_remote(&url, &window, Gopher::Navigate).await
 }
 
 /// Utfører et Gopher-søk (type 7)
@@ -1067,60 +522,14 @@ pub async fn fetch_gopher(url: String, window: tauri::Window) -> Result<Rendered
 /// * `query` - Brukerens søkestreng
 ///
 /// # Returns
-/// RenderedPage med søkeresultater
+/// Rendret side med søkeresultater eller innlastingsfeil
 #[tauri::command]
 pub async fn gopher_search(
     url: String,
     query: String,
     window: tauri::Window,
-) -> Result<RenderedPage, String> {
-    let host = extract_host(&url);
-
-    let _ = window.emit(
-        "loading-status",
-        format!("{} Gopher: Søker på {}...", EMOJI_GOPHER, host),
-    );
-
-    let result = gopher::search(&url, &query)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let bytes = result.body.len();
-    let _ = window.emit(
-        "loading-status",
-        format!("Overfører data... ({} bytes)", bytes),
-    );
-
-    let _ = window.emit("loading-status", "Konverterer søkeresultater...");
-    let gophermap_result = gophermap::to_markdown(&result.items, &result.final_url);
-
-    let _ = window.emit("loading-status", "Rendrer markdown...");
-    let html = markdown::render(&gophermap_result.markdown);
-
-    let title = gophermap_result
-        .title
-        .or_else(|| Some(format!("Søkeresultater: {}", query)));
-
-    let _ = window.emit("loading-status", "Dokument: Ferdig");
-
-    let page = RenderedPage {
-        html,
-        title,
-        url: Some(result.final_url.clone()),
-        is_remote: true,
-        was_converted: true,
-    };
-
-    // Lagre i cache
-    {
-        let mut cache = RENDER_CACHE.lock().unwrap();
-        if result.final_url != url {
-            cache.put(result.final_url.clone(), page.clone());
-        }
-        cache.put(url, page.clone());
-    }
-
-    Ok(page)
+) -> Result<LoadOutcome, LoadError> {
+    load_remote(&url, &window, Gopher::Search(&query)).await
 }
 
 /// Løser en relativ URL mot en Gopher base-URL
@@ -1133,7 +542,8 @@ pub async fn gopher_search(
 /// Absolutt URL
 #[tauri::command]
 pub fn resolve_gopher_url(base_url: String, relative_url: String) -> Result<String, String> {
-    gopher::resolve_gopher_url(&base_url, &relative_url).map_err(|e| e.to_string())
+    let resolved = gopher::resolve_gopher_url(&base_url, &relative_url);
+    guard_resolved(&base_url, resolved.map_err(|e| e.to_string())?)
 }
 
 /// Returnerer filosofi-innhold for når appen starter
