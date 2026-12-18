@@ -248,26 +248,13 @@ pub fn parse_gopher_url(url: &str) -> Result<GopherUrl, GopherError> {
     // Parse sti for type og selektor
     let path = parsed.path();
 
-    let (item_type, selector) = if path.is_empty() || path == "/" {
-        // Rot-meny
-        (GopherItemType::Directory, String::new())
-    } else {
-        // Fjern ledende '/'
-        let path_without_slash = &path[1..];
-
-        if path_without_slash.is_empty() {
-            (GopherItemType::Directory, String::new())
-        } else {
-            // Første tegn er typen
-            let type_char = path_without_slash.chars().next().unwrap();
-            let item_type = GopherItemType::from_char(type_char);
-            let selector = if path_without_slash.len() > 1 {
-                path_without_slash[1..].to_string()
-            } else {
-                String::new()
-            };
-            (item_type, selector)
-        }
+    let mut path_chars = path.strip_prefix('/').unwrap_or(path).chars();
+    let (item_type, selector) = match path_chars.next() {
+        Some(type_char) => (
+            GopherItemType::from_char(type_char),
+            path_chars.as_str().to_string(),
+        ),
+        None => (GopherItemType::Directory, String::new()),
     };
 
     Ok(GopherUrl {

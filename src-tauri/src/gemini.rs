@@ -3,8 +3,10 @@
 //! Implementerer Gemini-protokollen (gemini://) med TOFU (Trust On First Use)
 //! sertifikathåndtering. Bruker TLS over TCP på port 1965.
 
+use crate::mutex::lock_or_recover;
 use log::{debug, info, warn};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use serde::{Deserialize, Serialize};
@@ -261,7 +263,10 @@ impl GeminiClient {
 
     /// Opprett en ny GeminiClient med egendefinert timeout
     pub fn with_timeout(timeout_seconds: u64) -> Self {
-        let tls_config = ClientConfig::builder()
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let tls_config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("AWS-LC støtter rustls sine standard TLS-versjoner")
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(TofuVerifier))
             .with_no_client_auth();
@@ -380,7 +385,7 @@ impl GeminiClient {
                 let fingerprint = cert_fingerprint(cert);
                 debug!("Gemini: Sertifikat-fingerprint mottatt for {}", host_port);
 
-                let mut store = self.tofu_store.lock().unwrap();
+                let mut store = lock_or_recover(&self.tofu_store, "Gemini TOFU");
                 store.verify(&host_port, &fingerprint)?;
 
                 // Lagre oppdatert TOFU-lager

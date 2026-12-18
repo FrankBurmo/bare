@@ -2,6 +2,8 @@
 //!
 //! Hovedmodul som starter Tauri-applikasjonen og registrerer commands.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 mod bookmarks;
 mod commands;
 mod converter;
@@ -11,6 +13,8 @@ mod gemtext;
 mod gopher;
 mod gophermap;
 mod markdown;
+mod mutex;
+mod pipeline;
 mod settings;
 
 use log::info;
@@ -19,8 +23,8 @@ use log::info;
 pub fn run() {
     env_logger::init();
 
-    // Installer rustls crypto-provider (ring) før noe annet bruker TLS
-    rustls::crypto::ring::default_provider()
+    // Reqwest bruker prosessens TLS-leverandør med rustls-no-provider.
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("Kunne ikke installere rustls crypto provider");
 

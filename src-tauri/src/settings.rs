@@ -5,7 +5,17 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
 use thiserror::Error;
+
+/// Global innstillingslagring, delt mellom IPC og innlastingspipelinen.
+pub(crate) static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| {
+    let path = get_settings_path();
+    Mutex::new(Settings::load(&path).unwrap_or_else(|error| {
+        log::warn!("{error}");
+        Settings::default()
+    }))
+});
 
 /// Feil som kan oppstå ved innstillingsoperasjoner
 #[derive(Debug, Error)]
