@@ -45,14 +45,20 @@ pub struct RenderedPage {
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum LoadOutcome {
-    Page { page: RenderedPage },
-    NeedsConversion { url: String },
+    Page {
+        page: RenderedPage,
+    },
+    NeedsConversion {
+        url: String,
+    },
     NeedsInput {
         prompt: String,
         sensitive: bool,
         url: String,
     },
-    NeedsSearch { url: String },
+    NeedsSearch {
+        url: String,
+    },
 }
 
 /// Maskinlesbar feilkode for innlastingskommandoer.
@@ -167,7 +173,9 @@ pub(crate) enum Fetched {
         sensitive: bool,
         url: String,
     },
-    NeedsSearch { url: String },
+    NeedsSearch {
+        url: String,
+    },
 }
 
 /// Dokument fra nettverket før normalisering og rendering.
@@ -334,7 +342,9 @@ fn normalize_to_markdown(
         },
         RawBody::Gophermap(items, kind) => {
             status(match &kind {
-                GophermapKind::Menu => LoadingStatus::Converting { format: "Gophermap" },
+                GophermapKind::Menu => LoadingStatus::Converting {
+                    format: "Gophermap",
+                },
                 GophermapKind::Error => LoadingStatus::ConvertingError,
                 GophermapKind::Search(_) => LoadingStatus::ConvertingSearch,
             });

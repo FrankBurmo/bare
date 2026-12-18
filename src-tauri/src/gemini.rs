@@ -461,12 +461,14 @@ impl GeminiClient {
 
                 let body_str = String::from_utf8_lossy(&body).to_string();
 
-                Ok(FetchOutcome::Complete(GeminiOutcome::Page(GeminiResponse {
-                    status,
-                    meta,
-                    body: body_str,
-                    final_url: url_str.to_string(),
-                })))
+                Ok(FetchOutcome::Complete(GeminiOutcome::Page(
+                    GeminiResponse {
+                        status,
+                        meta,
+                        body: body_str,
+                        final_url: url_str.to_string(),
+                    },
+                )))
             }
             3 => {
                 // Redirect
