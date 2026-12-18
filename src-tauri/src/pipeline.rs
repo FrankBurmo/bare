@@ -707,7 +707,7 @@ mod tests {
                 3,
             ),
             (
-                "gopher://pipeline.test/7search",
+                "gopher://pipeline.test/7cached-search",
                 Gopher::Search("term").cache_policy(),
                 2,
             ),
