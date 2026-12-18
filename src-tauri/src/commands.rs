@@ -8,7 +8,10 @@ use crate::gemini;
 use crate::gopher;
 use crate::markdown;
 use crate::mutex::lock_or_recover;
-use crate::pipeline::{self, Gemini, Gopher, Http, Protocol, RenderedPage};
+use crate::pipeline::{
+    self, Gemini, Gopher, Http, LoadError, LoadErrorCode, LoadOutcome, LoadingStatus, Protocol,
+    RenderedPage,
+};
 use crate::settings::{self, ConversionMode, FontFamily, Settings, Theme, SETTINGS};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -16,8 +19,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use tauri::{Emitter, WebviewUrl, WebviewWindowBuilder};
-
-const EMOJI_FILE: &str = "📁";
 
 /// Global bokmerke-lagring
 static BOOKMARKS: LazyLock<Mutex<BookmarkStore>> = LazyLock::new(|| {
@@ -103,24 +104,22 @@ pub fn open_file(path: String, window: tauri::Window) -> Result<RenderedPage, St
     }
 
     // Steg 1: Åpner fil
-    let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("fil");
-    let _ = window.emit(
-        "loading-status",
-        format!("{} Lokal fil: Åpner {}...", EMOJI_FILE, filename),
-    );
+    let filename = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned();
+    emit_loading_status(&window, LoadingStatus::OpeningFile { filename });
 
     // Les innholdet
     let content = fs::read_to_string(&path).map_err(|e| format!("Kunne ikke lese fil: {}", e))?;
 
     // Steg 2: Rendrer markdown
-    let _ = window.emit(
-        "loading-status",
-        format!("{} Lokal fil: Rendrer markdown...", EMOJI_FILE),
-    );
+    emit_loading_status(&window, LoadingStatus::Rendering);
     let html = markdown::render(&content);
     let title = markdown::extract_title(&content);
 
-    let _ = window.emit("loading-status", "Dokument: Ferdig");
+    emit_loading_status(&window, LoadingStatus::Loaded);
 
     Ok(RenderedPage {
         html,
@@ -131,16 +130,18 @@ pub fn open_file(path: String, window: tauri::Window) -> Result<RenderedPage, St
     })
 }
 
+fn emit_loading_status(window: &tauri::Window, status: LoadingStatus) {
+    if let Err(error) = window.emit("loading-status", status) {
+        log::warn!("Kunne ikke sende lastestatus: {error}");
+    }
+}
+
 async fn load_remote(
     url: &str,
     window: &tauri::Window,
     protocol: impl Protocol,
-) -> Result<RenderedPage, String> {
-    let status = |message: &str| {
-        if let Err(error) = window.emit("loading-status", message) {
-            log::warn!("Kunne ikke sende lastestatus: {error}");
-        }
-    };
+) -> Result<LoadOutcome, LoadError> {
+    let status = |message| emit_loading_status(window, message);
     pipeline::load(url, &protocol, &status).await
 }
 
@@ -150,9 +151,9 @@ async fn load_remote(
 /// * `url` - URL til markdown-filen som skal hentes
 ///
 /// # Returns
-/// RenderedPage med HTML og tittel, eller feilmelding
+/// Rendret side, forespørsel om konvertering eller innlastingsfeil
 #[tauri::command]
-pub async fn fetch_url(url: String, window: tauri::Window) -> Result<RenderedPage, String> {
+pub async fn fetch_url(url: String, window: tauri::Window) -> Result<LoadOutcome, LoadError> {
     load_remote(&url, &window, Http::Navigate).await
 }
 
@@ -162,9 +163,9 @@ pub async fn fetch_url(url: String, window: tauri::Window) -> Result<RenderedPag
 /// * `url` - URL til siden som skal konverteres
 ///
 /// # Returns
-/// RenderedPage med konvertert innhold
+/// Rendret side med konvertert innhold eller innlastingsfeil
 #[tauri::command]
-pub async fn convert_url(url: String, window: tauri::Window) -> Result<RenderedPage, String> {
+pub async fn convert_url(url: String, window: tauri::Window) -> Result<LoadOutcome, LoadError> {
     load_remote(&url, &window, Http::Convert).await
 }
 
@@ -456,9 +457,9 @@ pub fn zoom_reset() -> Result<SettingsInfo, String> {
 /// * `url` - Gemini-URL å hente (gemini://...)
 ///
 /// # Returns
-/// RenderedPage med konvertert gemtext→markdown→HTML, eller feilmelding
+/// Rendret side, forespørsel om input eller innlastingsfeil
 #[tauri::command]
-pub async fn fetch_gemini(url: String, window: tauri::Window) -> Result<RenderedPage, String> {
+pub async fn fetch_gemini(url: String, window: tauri::Window) -> Result<LoadOutcome, LoadError> {
     load_remote(&url, &window, Gemini).await
 }
 
@@ -471,15 +472,16 @@ pub async fn fetch_gemini(url: String, window: tauri::Window) -> Result<Rendered
 /// * `input` - Brukerens input-tekst
 ///
 /// # Returns
-/// RenderedPage med resultatet, eller feilmelding
+/// Rendret side, ny forespørsel om input eller innlastingsfeil
 #[tauri::command]
 pub async fn submit_gemini_input(
     url: String,
     input: String,
     window: tauri::Window,
-) -> Result<RenderedPage, String> {
+) -> Result<LoadOutcome, LoadError> {
     // Konstruer URL med input som query-parameter
-    let mut parsed = url::Url::parse(&url).map_err(|e| format!("Ugyldig URL: {}", e))?;
+    let mut parsed = gemini::GeminiClient::validate_url(&url)
+        .map_err(|error| LoadError::new(LoadErrorCode::InvalidUrl, error.to_string()))?;
     parsed.set_query(Some(&input));
 
     load_remote(parsed.as_str(), &window, Gemini).await
@@ -507,9 +509,9 @@ pub fn resolve_gemini_url(base_url: String, relative_url: String) -> Result<Stri
 /// * `url` - Gopher-URL å hente (gopher://...)
 ///
 /// # Returns
-/// RenderedPage med konvertert gophermap→markdown→HTML, eller feilmelding
+/// Rendret side, forespørsel om søkestreng eller innlastingsfeil
 #[tauri::command]
-pub async fn fetch_gopher(url: String, window: tauri::Window) -> Result<RenderedPage, String> {
+pub async fn fetch_gopher(url: String, window: tauri::Window) -> Result<LoadOutcome, LoadError> {
     load_remote(&url, &window, Gopher::Navigate).await
 }
 
@@ -520,13 +522,13 @@ pub async fn fetch_gopher(url: String, window: tauri::Window) -> Result<Rendered
 /// * `query` - Brukerens søkestreng
 ///
 /// # Returns
-/// RenderedPage med søkeresultater
+/// Rendret side med søkeresultater eller innlastingsfeil
 #[tauri::command]
 pub async fn gopher_search(
     url: String,
     query: String,
     window: tauri::Window,
-) -> Result<RenderedPage, String> {
+) -> Result<LoadOutcome, LoadError> {
     load_remote(&url, &window, Gopher::Search(&query)).await
 }
 

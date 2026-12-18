@@ -109,7 +109,7 @@ model {
       technology 'Rust (async/await, Tokio)'
 
       commands = component 'commands.rs' {
-        description 'Tauri IPC-kommandoer eksponert til frontend. Videresender nettverkslasting til pipelinen og sender lastestatus.'
+        description 'Tauri IPC-kommandoer. Nettverkslasting returnerer LoadOutcome eller LoadError. Lastestatus sendes med i18n-nøkkel og eventuelle argumenter.'
       }
       pipeline = component 'pipeline.rs' {
         description 'Felles innlastingspipeline for HTTP, Gemini og Gopher. Henter via Protocol-adaptere, normaliserer til Markdown, rendrer og cacher.'
@@ -190,7 +190,7 @@ model {
 
   // IPC → Backend
   bare.tauri_runtime -> bare.backend.commands 'Kaller Rust-kommandoer'
-  bare.backend.commands -> bare.tauri_runtime 'Returnerer svar'
+  bare.backend.commands -> bare.tauri_runtime 'Returnerer svar og sender statusnøkler for innlasting'
 
   // Backend interne
   bare.backend.commands -> bare.backend.pipeline 'Laster eksterne dokumenter'
@@ -226,7 +226,7 @@ model {
   bare.frontend.main_js -> bare.frontend.navigation_js 'Kaller navigasjonsfunksjoner'
   bare.frontend.main_js -> bare.frontend.ui_js 'Oppdaterer UI-tilstand'
   bare.frontend.main_js -> bare.frontend.state_js 'Initialiserer global state'
-  bare.frontend.navigation_js -> bare.frontend.ui_js 'Oppdaterer statusbar og tittel'
+  bare.frontend.navigation_js -> bare.frontend.ui_js 'Viser side, feilmelding eller input-dialog ut fra IPC-svaret'
   bare.frontend.navigation_js -> bare.frontend.state_js 'Oppdaterer historikkliste'
   bare.frontend.settings_js -> bare.frontend.state_js 'Lagrer innstillinger i state'
   bare.frontend.bookmarks_js -> bare.frontend.state_js 'Oppdaterer bokmerkestilstand'

@@ -143,6 +143,7 @@ async function loadPath(path, addHistory = true) {
     }
     
     showLoading();
+    startFooterLoading();
     elements.urlBar.value = path;
     
     try {
@@ -159,6 +160,7 @@ async function loadPath(path, addHistory = true) {
         updateFooter(path);
         updateBookmarkButton();
     } catch (error) {
+        stopFooterLoading();
         showError(error);
     }
 }
@@ -170,91 +172,79 @@ async function loadPath(path, addHistory = true) {
  * @param {string} url - URL å laste
  * @param {boolean} addHistory - Om URL skal legges til historikken
  */
-async function loadUrl(url, addHistory = true) {
+function loadUrl(url, addHistory = true) {
+    return loadRemote('fetch_url', { url }, addHistory);
+}
+
+/**
+ * Laster en ekstern side eller åpner dialogen som innlastingen ber om.
+ * @param {string} command - IPC-kommando
+ * @param {{url: string, input?: string, query?: string}} args - Kommandoargumenter
+ * @param {boolean} addHistory - Om siden skal legges til historikken
+ * @param {boolean} updateAddress - Om URL skal vises før innlastingen
+ */
+async function loadRemote(command, args, addHistory = true, updateAddress = true) {
     showLoading();
     startFooterLoading();
-    elements.urlBar.value = url;
-    
+    if (updateAddress) {
+        elements.urlBar.value = args.url;
+    }
+
     try {
-        const result = await invokeNav('fetch_url', { url });
-        renderContent(result.html, result.title);
-        setCurrentPath(null);
-        setCurrentUrl(result.url || url);
-        
-        if (result.url) {
-            elements.urlBar.value = result.url;
+        const outcome = await invokeNav(command, args);
+        switch (outcome?.kind) {
+            case 'page': {
+                const page = outcome.page;
+                const url = page.url || args.url;
+                renderContent(page.html, page.title);
+                setCurrentPath(null);
+                setCurrentUrl(url);
+                if (page.url) {
+                    elements.urlBar.value = page.url;
+                }
+                if (addHistory) {
+                    addToHistory(url);
+                }
+                updateNavigationButtons();
+                updateFooter(url, page.was_converted || /^(gemini|gopher):/i.test(url));
+                updateBookmarkButton();
+                break;
+            }
+            case 'needsConversion':
+                stopFooterLoading();
+                if (confirm(t('input.conversionPrompt'))) {
+                    await loadRemote('convert_url', { url: outcome.url }, addHistory);
+                } else {
+                    showError(t('status.conversionCancelled'));
+                }
+                break;
+            case 'needsInput':
+                stopFooterLoading();
+                showGeminiInputDialog(outcome.prompt, outcome.url, outcome.sensitive);
+                break;
+            case 'needsSearch':
+                stopFooterLoading();
+                showGopherSearchDialog(outcome.url);
+                break;
+            default:
+                throw new Error(t('error.invalidLoadResponse'));
         }
-        
-        if (addHistory) {
-            addToHistory(result.url || url);
-        }
-        
-        updateNavigationButtons();
-        updateFooter(result.url || url, result.was_converted);
-        updateBookmarkButton();
     } catch (error) {
         stopFooterLoading();
-        // Sjekk om dette er en konverteringsprompt
-        if (typeof error === 'string' && error.startsWith(CONVERSION_PROMPT_PREFIX)) {
-            // Bruk indexOf for å unngå splitting av URL-er som inneholder ':'
-            const withoutPrefix = error.substring(CONVERSION_PROMPT_PREFIX.length);
-            const lastColon = withoutPrefix.lastIndexOf(':http');
-            let message, promptUrl;
-            if (lastColon !== -1) {
-                message = withoutPrefix.substring(0, lastColon);
-                promptUrl = withoutPrefix.substring(lastColon + 1);
-            } else {
-                // Fallback: bruk opprinnelig URL
-                message = withoutPrefix;
-                promptUrl = url;
-            }
-            
-            // Gjenopprett URL i adressefeltet mens brukeren velger
-            elements.urlBar.value = url;
-            
-            if (confirm(message)) {
-                await convertAndLoad(promptUrl, addHistory);
-            } else {
-                showError(t('status.conversionCancelled'));
-            }
-        } else {
-            showError(error);
-        }
+        showError(formatLoadError(error));
     }
 }
 
-// ===== URL Conversion =====
-
-/**
- * Konverterer og laster en URL
- * @param {string} url - URL å konvertere
- * @param {boolean} addHistory - Om URL skal legges til historikken
- */
-async function convertAndLoad(url, addHistory = true) {
-    showLoading();
-    startFooterLoading();
-    elements.urlBar.value = url;
-    
-    try {
-        const result = await invokeNav('convert_url', { url });
-        renderContent(result.html, result.title);
-        setCurrentPath(null);
-        setCurrentUrl(result.url || url);
-        
-        if (result.url) {
-            elements.urlBar.value = result.url;
-        }
-        
-        if (addHistory) {
-            addToHistory(result.url || url);
-        }
-        
-        updateNavigationButtons();
-        updateFooter(result.url || url, true);
-        updateBookmarkButton();
-    } catch (error) {
-        stopFooterLoading();
-        showError(error);
+function formatLoadError(error) {
+    switch (error?.code) {
+        case 'markdownOnly':
+            return error.detail ? `${t('status.markdownOnly')} (${error.detail})` : t('status.markdownOnly');
+        case 'unsupportedContent':
+            return t('error.unsupportedContent', { format: error.detail });
+        case 'clientCertificateRequired':
+            return t('status.clientCertificateRequired');
+        default:
+            return error?.detail || error?.message || (typeof error === 'string' ? error : t('status.fetchFailed'));
     }
 }
 
@@ -404,42 +394,8 @@ async function resolveAndNavigate(href) {
  * @param {string} url - Gemini-URL å laste (gemini://...)
  * @param {boolean} addHistory - Om URL skal legges til historikken
  */
-async function loadGeminiUrl(url, addHistory = true) {
-    showLoading();
-    startFooterLoading();
-    elements.urlBar.value = url;
-    
-    try {
-        const result = await invokeNav('fetch_gemini', { url });
-        renderContent(result.html, result.title);
-        setCurrentPath(null);
-        setCurrentUrl(result.url || url);
-        
-        if (result.url) {
-            elements.urlBar.value = result.url;
-        }
-        
-        if (addHistory) {
-            addToHistory(result.url || url);
-        }
-        
-        updateNavigationButtons();
-        updateFooter(result.url || url, true);
-        updateBookmarkButton();
-    } catch (error) {
-        stopFooterLoading();
-        
-        // Sjekk om dette er en input-prompt
-        if (typeof error === 'string' && error.startsWith(GEMINI_INPUT_PROMPT_PREFIX)) {
-            const prompt = error.substring(GEMINI_INPUT_PROMPT_PREFIX.length);
-            showGeminiInputDialog(prompt, url, false);
-        } else if (typeof error === 'string' && error.startsWith(GEMINI_SENSITIVE_INPUT_PROMPT_PREFIX)) {
-            const prompt = error.substring(GEMINI_SENSITIVE_INPUT_PROMPT_PREFIX.length);
-            showGeminiInputDialog(prompt, url, true);
-        } else {
-            showError(error);
-        }
-    }
+function loadGeminiUrl(url, addHistory = true) {
+    return loadRemote('fetch_gemini', { url }, addHistory);
 }
 
 /**
@@ -447,38 +403,8 @@ async function loadGeminiUrl(url, addHistory = true) {
  * @param {string} url - Original Gemini-URL som ba om input
  * @param {string} input - Brukerens input-tekst
  */
-async function submitGeminiInput(url, input) {
-    showLoading();
-    startFooterLoading();
-    
-    try {
-        const result = await invokeNav('submit_gemini_input', { url, input });
-        renderContent(result.html, result.title);
-        setCurrentPath(null);
-        setCurrentUrl(result.url || url);
-        
-        if (result.url) {
-            elements.urlBar.value = result.url;
-        }
-        
-        addToHistory(result.url || url);
-        updateNavigationButtons();
-        updateFooter(result.url || url, true);
-        updateBookmarkButton();
-    } catch (error) {
-        stopFooterLoading();
-        
-        // Sjekk om dette er enda en input-prompt
-        if (typeof error === 'string' && error.startsWith(GEMINI_INPUT_PROMPT_PREFIX)) {
-            const prompt = error.substring(GEMINI_INPUT_PROMPT_PREFIX.length);
-            showGeminiInputDialog(prompt, url, false);
-        } else if (typeof error === 'string' && error.startsWith(GEMINI_SENSITIVE_INPUT_PROMPT_PREFIX)) {
-            const prompt = error.substring(GEMINI_SENSITIVE_INPUT_PROMPT_PREFIX.length);
-            showGeminiInputDialog(prompt, url, true);
-        } else {
-            showError(error);
-        }
-    }
+function submitGeminiInput(url, input) {
+    return loadRemote('submit_gemini_input', { url, input }, true, false);
 }
 
 // ===== Gopher Loading =====
@@ -488,39 +414,8 @@ async function submitGeminiInput(url, input) {
  * @param {string} url - Gopher-URL å laste (gopher://...)
  * @param {boolean} addHistory - Om URL skal legges til historikken
  */
-async function loadGopherUrl(url, addHistory = true) {
-    showLoading();
-    startFooterLoading();
-    elements.urlBar.value = url;
-    
-    try {
-        const result = await invokeNav('fetch_gopher', { url });
-        renderContent(result.html, result.title);
-        setCurrentPath(null);
-        setCurrentUrl(result.url || url);
-        
-        if (result.url) {
-            elements.urlBar.value = result.url;
-        }
-        
-        if (addHistory) {
-            addToHistory(result.url || url);
-        }
-        
-        updateNavigationButtons();
-        updateFooter(result.url || url, true);
-        updateBookmarkButton();
-    } catch (error) {
-        stopFooterLoading();
-        
-        // Sjekk om dette er en søke-prompt
-        if (typeof error === 'string' && error.startsWith(GOPHER_SEARCH_PROMPT_PREFIX)) {
-            const searchUrl = error.substring(GOPHER_SEARCH_PROMPT_PREFIX.length);
-            showGopherSearchDialog(searchUrl);
-        } else {
-            showError(error);
-        }
-    }
+function loadGopherUrl(url, addHistory = true) {
+    return loadRemote('fetch_gopher', { url }, addHistory);
 }
 
 /**
@@ -528,28 +423,8 @@ async function loadGopherUrl(url, addHistory = true) {
  * @param {string} url - Gopher-søke-URL
  * @param {string} query - Søkestreng
  */
-async function submitGopherSearch(url, query) {
-    showLoading();
-    startFooterLoading();
-    
-    try {
-        const result = await invokeNav('gopher_search', { url, query });
-        renderContent(result.html, result.title);
-        setCurrentPath(null);
-        setCurrentUrl(result.url || url);
-        
-        if (result.url) {
-            elements.urlBar.value = result.url;
-        }
-        
-        addToHistory(result.url || url);
-        updateNavigationButtons();
-        updateFooter(result.url || url, true);
-        updateBookmarkButton();
-    } catch (error) {
-        stopFooterLoading();
-        showError(error);
-    }
+function submitGopherSearch(url, query) {
+    return loadRemote('gopher_search', { url, query }, true, false);
 }
 
 // ===== File Dialog =====

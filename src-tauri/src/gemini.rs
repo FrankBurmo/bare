@@ -36,10 +36,19 @@ const MAX_REDIRECTS: u8 = 5;
 
 /// Internt resultat fra en enkelt fetch-operasjon
 enum FetchOutcome {
-    /// Ferdig resultat
-    Success(GeminiResponse),
+    Complete(GeminiOutcome),
     /// Redirect til ny URL
     Redirect(String),
+}
+
+/// Innhold eller en forespørsel om input fra Gemini-serveren.
+pub(crate) enum GeminiOutcome {
+    Page(GeminiResponse),
+    NeedsInput {
+        prompt: String,
+        sensitive: bool,
+        url: String,
+    },
 }
 
 /// Feil som kan oppstå under Gemini-forespørsler
@@ -62,12 +71,6 @@ pub enum GeminiError {
 
     #[error("Ugyldig respons fra serveren: {0}")]
     InvalidResponse(String),
-
-    #[error("Serveren ber om input: {0}")]
-    InputRequired(String),
-
-    #[error("Sensitiv input forespurt: {0}")]
-    SensitiveInputRequired(String),
 
     #[error("For mange redirects (maks {0})")]
     RedirectLoop(u8),
@@ -94,8 +97,8 @@ pub struct GeminiResponse {
     pub status: u8,
     /// Meta-felt (MIME-type for 2x, URL for 3x, feilmelding for 4x/5x)
     pub meta: String,
-    /// Respons-body (kun for 2x-statuskoder)
-    pub body: Option<String>,
+    /// Respons-body for 2x-statuskoder
+    pub body: String,
     /// Den endelige URL-en (etter eventuelle redirects)
     pub final_url: String,
 }
@@ -311,7 +314,7 @@ impl GeminiClient {
     }
 
     /// Hent innhold fra en Gemini-URL
-    pub async fn fetch(&self, url_str: &str) -> Result<GeminiResponse, GeminiError> {
+    pub(crate) async fn fetch(&self, url_str: &str) -> Result<GeminiOutcome, GeminiError> {
         let mut current_url = url_str.to_string();
         let mut redirect_count: u8 = 0;
 
@@ -321,7 +324,7 @@ impl GeminiClient {
             }
 
             match self.fetch_single(&current_url).await? {
-                FetchOutcome::Success(response) => return Ok(response),
+                FetchOutcome::Complete(outcome) => return Ok(outcome),
                 FetchOutcome::Redirect(new_url) => {
                     info!(
                         "Gemini: Redirect {} -> {} (#{}/{})",
@@ -428,12 +431,14 @@ impl GeminiClient {
         // Håndter statuskoder
         match status / 10 {
             1 => {
-                // Input påkrevd
-                if status == 11 {
-                    Err(GeminiError::SensitiveInputRequired(meta))
-                } else {
-                    Err(GeminiError::InputRequired(meta))
-                }
+                // Ny input erstatter query, så ikke send eventuell tidligere input tilbake.
+                let mut prompt_url = url;
+                prompt_url.set_query(None);
+                Ok(FetchOutcome::Complete(GeminiOutcome::NeedsInput {
+                    prompt: meta,
+                    sensitive: status == 11,
+                    url: prompt_url.to_string(),
+                }))
             }
             2 => {
                 // Suksess — les body
@@ -456,12 +461,12 @@ impl GeminiClient {
 
                 let body_str = String::from_utf8_lossy(&body).to_string();
 
-                Ok(FetchOutcome::Success(GeminiResponse {
+                Ok(FetchOutcome::Complete(GeminiOutcome::Page(GeminiResponse {
                     status,
                     meta,
-                    body: Some(body_str),
+                    body: body_str,
                     final_url: url_str.to_string(),
-                }))
+                })))
             }
             3 => {
                 // Redirect
