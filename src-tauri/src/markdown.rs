@@ -8,10 +8,22 @@ use ammonia::Builder;
 use pulldown_cmark::{html, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use slug::slugify;
 use std::collections::HashSet;
+use std::sync::LazyLock;
 use syntect::easy::HighlightLines;
-use syntect::highlighting::ThemeSet;
+use syntect::highlighting::{Theme, ThemeSet};
 use syntect::html::{styled_line_to_highlighted_html, IncludeBackground};
 use syntect::parsing::SyntaxSet;
+
+/// Syntaksdefinisjoner lastes én gang (dyrt å deserialisere)
+static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
+
+/// Fargetema for syntaksutheving lastes én gang
+static SYNTAX_THEME: LazyLock<Theme> = LazyLock::new(|| {
+    ThemeSet::load_defaults()
+        .themes
+        .remove("base16-ocean.dark")
+        .unwrap_or_default()
+});
 
 #[derive(Debug)]
 struct Heading {
@@ -35,9 +47,8 @@ pub fn render(content: &str) -> String {
     options.insert(Options::ENABLE_HEADING_ATTRIBUTES);
     options.insert(Options::ENABLE_FOOTNOTES);
 
-    let ss = SyntaxSet::load_defaults_newlines();
-    let ts = ThemeSet::load_defaults();
-    let theme = &ts.themes["base16-ocean.dark"];
+    let ss = &*SYNTAX_SET;
+    let theme = &*SYNTAX_THEME;
 
     let parser = Parser::new_ext(content, options);
 
@@ -73,7 +84,7 @@ pub fn render(content: &str) -> String {
                 html.push_str("<pre class=\"syntax-highlight\"><code>");
 
                 for line in code_content.lines() {
-                    let regions = h.highlight_line(line, &ss).unwrap_or_default();
+                    let regions = h.highlight_line(line, ss).unwrap_or_default();
                     let line_html =
                         styled_line_to_highlighted_html(&regions, IncludeBackground::No)
                             .unwrap_or_else(|_| line.to_string());
@@ -284,6 +295,12 @@ mod tests {
         assert!(output.contains("href=\"#h2\""));
         assert!(output.contains("href=\"#h3\""));
         assert!(!output.contains("href=\"#h4\"")); // H4 skal ikke være i TOC
+    }
+
+    #[test]
+    fn test_syntax_theme_is_loaded() {
+        // Sikrer at det navngitte temaet faktisk finnes, ikke stille fallback til default
+        assert!(SYNTAX_THEME.settings.background.is_some());
     }
 
     #[test]

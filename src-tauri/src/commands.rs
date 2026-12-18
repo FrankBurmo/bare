@@ -418,7 +418,14 @@ pub async fn convert_url(url: String, window: tauri::Window) -> Result<RenderedP
 /// Absolutt URL
 #[tauri::command]
 pub fn resolve_url(base_url: String, relative_url: String) -> Result<String, String> {
-    fetcher::resolve_url(&base_url, &relative_url).map_err(|e| e.to_string())
+    let resolved = fetcher::resolve_url(&base_url, &relative_url);
+    guard_resolved(&base_url, resolved.map_err(|e| e.to_string())?)
+}
+
+/// Avviser løste URL-er som ville latt en ekstern side åpne lokale filer
+fn guard_resolved(base_url: &str, resolved: String) -> Result<String, String> {
+    fetcher::ensure_no_local_escalation(base_url, &resolved).map_err(|e| e.to_string())?;
+    Ok(resolved)
 }
 
 // ===== Bokmerke-commands =====
@@ -867,7 +874,8 @@ pub async fn submit_gemini_input(
 /// Absolutt URL
 #[tauri::command]
 pub fn resolve_gemini_url(base_url: String, relative_url: String) -> Result<String, String> {
-    gemini::resolve_gemini_url(&base_url, &relative_url).map_err(|e| e.to_string())
+    let resolved = gemini::resolve_gemini_url(&base_url, &relative_url);
+    guard_resolved(&base_url, resolved.map_err(|e| e.to_string())?)
 }
 
 // ===== Gopher-commands =====
@@ -1133,7 +1141,8 @@ pub async fn gopher_search(
 /// Absolutt URL
 #[tauri::command]
 pub fn resolve_gopher_url(base_url: String, relative_url: String) -> Result<String, String> {
-    gopher::resolve_gopher_url(&base_url, &relative_url).map_err(|e| e.to_string())
+    let resolved = gopher::resolve_gopher_url(&base_url, &relative_url);
+    guard_resolved(&base_url, resolved.map_err(|e| e.to_string())?)
 }
 
 /// Returnerer filosofi-innhold for når appen starter

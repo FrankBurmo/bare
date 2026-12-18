@@ -261,10 +261,49 @@ async function convertAndLoad(url, addHistory = true) {
 // ===== Link Resolution =====
 
 /**
+ * Sjekker om gjeldende side kommer fra nettverket (ikke lokal fil eller startside)
+ * @returns {boolean}
+ */
+function isRemoteOrigin() {
+    const currentUrl = state.currentUrl;
+    return Boolean(currentUrl) && !/^file:/i.test(currentUrl);
+}
+
+/**
+ * Sjekker om et lenkemål peker til det lokale filsystemet
+ * @param {string} target - Lenke eller løst URL
+ * @returns {boolean}
+ */
+function isLocalTarget(target) {
+    const trimmed = target.trim();
+    return /^file:/i.test(trimmed)
+        || /^[a-zA-Z]:[\\/]/.test(trimmed)
+        || /^\\\\/.test(trimmed);
+}
+
+/**
+ * Blokkerer navigasjon fra en ekstern side til lokale filer
+ * @param {string} target - Lenke eller løst URL
+ * @returns {boolean} True hvis navigasjonen ble blokkert
+ */
+function blockLocalEscalation(target) {
+    if (isRemoteOrigin() && isLocalTarget(target)) {
+        console.warn('Blokkerte lenke fra ekstern side til lokal fil:', target);
+        showStatus(t('status.localFileBlocked'), true);
+        return true;
+    }
+    return false;
+}
+
+/**
  * Løser og navigerer til en lenke
  * @param {string} href - Lenke å følge
  */
 async function resolveAndNavigate(href) {
+    if (blockLocalEscalation(href)) {
+        return;
+    }
+
     // Absolutte URLer
     if (href.startsWith('http://') || href.startsWith('https://')) {
         if (isPdfUrl(href)) {
@@ -325,6 +364,10 @@ async function resolveAndNavigate(href) {
                 });
             }
             
+            if (blockLocalEscalation(resolvedUrl)) {
+                return;
+            }
+
             if (resolvedUrl.startsWith('file://')) {
                 const path = resolvedUrl.replace('file://', '');
                 await loadPath(path);
